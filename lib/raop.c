@@ -31,7 +31,7 @@
 #include "compat.h"
 #include "raop_rtp_mirror.h"
 #include "raop_ntp.h"
-
+#include "sdp.h"
 
 /* libplist-2.3.0  API change */
 #ifndef PLIST_230
@@ -94,8 +94,10 @@ struct raop_s {
     char *random_pw;
     unsigned char auth_fail_count;
 
-  /* used for setting HLS video language choices */
-    char *lang;
+    /* used for setting HLS video language choices */
+    const char *lang;
+    const char *lang_system;
+    const char *lang_subtitles;
 };
 
 struct raop_conn_s {
@@ -119,6 +121,7 @@ struct raop_conn_s {
     char *client_session_id;
     bool authenticated;
     bool have_active_remote;
+    sdp_t *sdp;
 };
 typedef struct raop_conn_s raop_conn_t;
 
@@ -140,6 +143,7 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
     conn->raop_rtp = NULL;
     conn->raop_rtp_mirror = NULL;
     conn->raop_ntp = NULL;
+    conn->sdp = NULL;
     conn->fairplay = fairplay_init(raop->logger);
 
     if (!conn->fairplay) {
@@ -424,6 +428,8 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             }
         } else if (!strcmp(method, "OPTIONS")) {
             handler = &raop_handler_options;
+        //} else if (!strcmp(method, "ANNOUNCE")) {
+        //      handler = &raop_handler_announce;
         } else if (!strcmp(method, "SETUP")) {
             raop->hls_pending = false;
             handler = &raop_handler_setup;
@@ -576,6 +582,9 @@ conn_destroy(void *ptr) {
     if (conn->client_session_id) {
         free(conn->client_session_id);
     }
+    if (conn->sdp) {
+        sdp_destroy(conn->sdp);
+    }
 
     free(conn);
 }
@@ -642,6 +651,8 @@ raop_init(raop_callbacks_t *callbacks) {
     raop->nonce = NULL;
 
     raop->lang = NULL;
+    raop->lang_subtitles = NULL;
+    raop->lang_system = NULL;
     return raop;
 }
 
@@ -706,10 +717,6 @@ raop_destroy(raop_t *raop) {
         }
         if (raop->random_pw) {
             free(raop->random_pw);
-        }
-
-        if (raop->lang) {
-            free(raop->lang);
         }
 
         free(raop);
@@ -820,20 +827,14 @@ raop_set_dnssd(raop_t *raop, dnssd_t *dnssd) {
 }
 
 void
-raop_set_lang(raop_t *raop, const char *lang) {
-    if (raop->lang) {
-        free (raop->lang);
-        raop->lang = NULL;
-    }
+raop_set_lang(raop_t *raop, const char *lang, const char *lang_subtitles, const char *lang_system) {
     if (lang && strlen(lang)) {
-        raop->lang = (char *) calloc(strlen(lang) + 1, sizeof(char));
-        memcpy(raop->lang, lang, strlen(lang));
+        raop->lang = lang;
     }
-}
-
-char *
-raop_get_lang(raop_t *raop) {
-    return raop->lang;
+    if (lang_subtitles && strlen(lang_subtitles)) {
+        raop->lang_subtitles = lang_subtitles;
+    }
+    raop->lang_system = lang_system;
 }
 
 int
@@ -855,7 +856,7 @@ void raop_remove_known_connections(raop_t * raop) {
 
 void raop_remove_hls_connections(raop_t * raop) {
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_HLS);
-    httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_PTTH);
+    httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_EVENT);
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_AIRPLAY);
 }
 
@@ -886,4 +887,22 @@ void raop_handle_eos(raop_t *raop) {
 
 uint64_t get_local_time() {
     return raop_ntp_get_local_time();
+}
+
+void ntp_global_init(void) {
+    raop_ntp_global_init();
+}
+
+const char *get_codec_string(hls_video_codec_t codec) {
+    const char *codec_string[] = {
+      "AVC",
+      "HEVC",
+      "VP9",
+      "AV1",
+      "UNKNOWN"
+    };
+    if (codec < AVC || codec >= UNKNOWN) {
+        return NULL;
+    }
+    return codec_string[codec];
 }

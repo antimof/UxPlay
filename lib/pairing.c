@@ -198,16 +198,18 @@ pairing_session_get_public_key(pairing_session_t *session, unsigned char ecdh_ke
 int
 pairing_session_make_nonce(pairing_session_t *session, uint64_t *local_time, const char *client_data, unsigned char *nonce, int len)  {
     unsigned char hash[SHA512_DIGEST_LENGTH];
+    unsigned char ed_ours[ED25519_KEY_SIZE];
     if (len > (int) sizeof(hash)) {
       return -1;
     }
     if (!client_data || !local_time || !session || !nonce || len <= 0) {
       return -2;
     }
+    ed25519_key_get_raw(ed_ours, session->ed_ours);
     sha_ctx_t *ctx = sha_init();
     sha_update(ctx, (const unsigned char *) local_time, sizeof(uint64_t));
     sha_update(ctx, (const unsigned char *) client_data, strlen(client_data));
-    sha_update(ctx, (const unsigned char *) session->ed_ours, ED25519_KEY_SIZE);
+    sha_update(ctx, (const unsigned char *) ed_ours, ED25519_KEY_SIZE);
     sha_final(ctx, hash, NULL);
     sha_destroy(ctx);
     memcpy(nonce, hash, len);
@@ -499,7 +501,7 @@ random_pin() {
 
 int
 srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_id, const char *pin,
-             const char **salt, int *len_salt, const char **pk, int *len_pk) {
+             const char **salt, int *len_salt,  char **pk, int *len_pk) {
     if (strlen(device_id) > SRP_USERNAME_SIZE) {
         return -1;
     }
@@ -530,14 +532,25 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
                                        (const unsigned char **) &srp_s, &len_s,
                                        (const unsigned char **) &srp_v, &len_v,
                                        NULL, NULL);
-    if (len_s != SRP_SALT_SIZE || len_v != SRP_VERIFIER_SIZE) {
+
+    /* srp_create_salted_verification_key does not return leading zeros of srp_s and srp_v */
+    int s_offset = SRP_SALT_SIZE - len_s;
+    int v_offset = SRP_VERIFIER_SIZE - len_v;
+    
+    if (s_offset < 0 || v_offset < 0) {
         return -3;
     }
 
-    memcpy(session->srp->salt, srp_s, SRP_SALT_SIZE);
-    memcpy(session->srp->verifier, srp_v, SRP_VERIFIER_SIZE);
+    memcpy(session->srp->salt + s_offset, srp_s, len_s);
+    memcpy(session->srp->verifier + v_offset, srp_v, len_v);
+    if (s_offset) {
+        memset(session->srp->salt, 0, s_offset);
+    }
+    if (v_offset) {
+        memset(session->srp->verifier, 0, v_offset);
+    }
 
-    *salt = (char *) session->srp->salt;
+    *salt = (char *) session->srp->salt + s_offset;
     *len_salt = len_s;
 
     srp_create_server_ephemeral_key(SRP_SHA, SRP_NG,
@@ -549,12 +562,15 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
     *pk = (char *) srp_B;
     *len_pk = len_B;
 
+    free(srp_s);
+    free(srp_v);
+
     return 0;
 }
 
 int
 srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigned char *A,
-                    int len_A, unsigned char *proof, int client_proof_len, int proof_len) {
+                   int len_A, unsigned char *proof, int proof_len) {
     int authenticated  = 0;
     const unsigned char *B =  NULL;
     const unsigned char *b = session->srp->private_key;

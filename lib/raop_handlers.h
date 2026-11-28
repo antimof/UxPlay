@@ -148,7 +148,7 @@ raop_handler_info(raop_conn_t *conn,
     plist_t status_flags_node = plist_new_uint(68);
     plist_dict_set_item(res_node, "statusFlags", status_flags_node);
 
-    plist_t keep_alive_low_power_node = plist_new_uint(1);
+    plist_t keep_alive_low_power_node = plist_new_bool(1);
     plist_dict_set_item(res_node, "keepAliveLowPower", keep_alive_low_power_node);
 
     plist_t source_version_node = plist_new_string(GLOBAL_VERSION);
@@ -311,7 +311,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         /* this is the initial pair-setup-pin request */
         const char *salt = NULL;
         char pin[6] = { '\0' };
-        const char *pk = NULL;
+        char *pk = NULL;
         int len_pk = 0, len_salt = 0;
         char *method = NULL;
         char *user = NULL;
@@ -342,6 +342,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         plist_t res_root_node = plist_new_dict();
         plist_t res_salt_node = plist_new_data(salt, len_salt);
         plist_t res_pk_node = plist_new_data(pk, len_pk);
+        free(pk);
         plist_dict_set_item(res_root_node, "pk", res_pk_node);	
         plist_dict_set_item(res_root_node, "salt", res_salt_node);
         plist_to_bin(res_root_node, response_data, (uint32_t*) response_datalen);
@@ -352,34 +353,36 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         /* this is the second part of pair-setup-pin request */
         char *client_pk = NULL;
         char *client_proof = NULL;
-        unsigned char proof[64] = { '\0' };
-        memset(proof, 0, sizeof(proof));
+        unsigned char proof[SRP_PROOF_SIZE] = { '\0' };
         uint64_t client_pk_len = 0;
         uint64_t client_proof_len = 0;
         plist_get_data_val(req_pk_node, &client_pk, &client_pk_len); 
         plist_get_data_val(req_proof_node, &client_proof, &client_proof_len);
         if (logger_debug) {
-            char *str = utils_data_to_string((const unsigned char *) client_proof, client_proof_len, 20);
+            char *str = utils_data_to_string((const unsigned char *) client_proof, client_proof_len, SRP_PROOF_SIZE);
             logger_log(raop->logger, LOGGER_DEBUG, "client SRP6a proof <M> :\n%s", str);	    
             free (str);
         }
-        memcpy(proof, client_proof, (int) client_proof_len);
-        free (client_proof);
-        int ret = srp_validate_proof(conn->session, raop->pairing, (const unsigned char *) client_pk,
-                                     (int) client_pk_len, proof, (int) client_proof_len, (int) sizeof(proof));
-        free (client_pk);
+        int ret = -1;
+        if (client_proof_len == SRP_PROOF_SIZE) {
+            memcpy(proof, client_proof, sizeof(proof));
+            ret = srp_validate_proof(conn->session, raop->pairing, (const unsigned char *) client_pk,
+                                     (int) client_pk_len, proof, (int) sizeof(proof));
+        }   
+        plist_mem_free (client_proof);
+        plist_mem_free (client_pk);
         plist_free(req_root_node);
         if (ret < 0) {
             logger_log(raop->logger, LOGGER_ERR, "Client Authentication Failure (client proof not validated)");
             goto authentication_failed;
         }
         if (logger_debug) {
-	    char *str = utils_data_to_string((const unsigned char *) proof, sizeof(proof), 20);
+            char *str = utils_data_to_string((const unsigned char *) proof, sizeof(proof), SRP_PROOF_SIZE);
             logger_log(raop->logger, LOGGER_DEBUG, "server SRP6a proof <M1> :\n%s", str);
             free (str);
         }
         plist_t res_root_node = plist_new_dict();
-        plist_t res_proof_node = plist_new_data((const char *) proof, 20);
+        plist_t res_proof_node = plist_new_data((const char *) proof, SRP_PROOF_SIZE);
         plist_dict_set_item(res_root_node, "proof", res_proof_node);	
         plist_to_bin(res_root_node, response_data, (uint32_t*) response_datalen);
         plist_free(res_root_node);
@@ -393,24 +396,26 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         uint64_t client_authtag_len = 0;
         unsigned char epk[ED25519_KEY_SIZE];
         unsigned char authtag[GCM_AUTHTAG_SIZE];
-        int ret = 0;
+        int ret = -1;
         plist_get_data_val(req_epk_node, &client_epk, &client_epk_len); 
         plist_get_data_val(req_authtag_node, &client_authtag, &client_authtag_len);
 
         if (logger_debug) {
             char *str = utils_data_to_string((const unsigned char *) client_epk, client_epk_len, 16);
             logger_log(raop->logger, LOGGER_DEBUG, "client_epk %d:\n%s\n", (int) client_epk_len, str);
+            free (str);
             str = utils_data_to_string((const unsigned char *) client_authtag, client_authtag_len, 16);
             logger_log(raop->logger, LOGGER_DEBUG, "client_authtag  %d:\n%s\n", (int) client_authtag_len, str);
             free (str);
         }
-
-        memcpy(epk, client_epk, ED25519_KEY_SIZE);
-        memcpy(authtag, client_authtag, GCM_AUTHTAG_SIZE);
-        free (client_authtag);
-        free (client_epk);
+        if (client_epk_len == ED25519_KEY_SIZE && client_authtag_len == GCM_AUTHTAG_SIZE) { 
+            memcpy(epk, client_epk, ED25519_KEY_SIZE);
+            memcpy(authtag, client_authtag, GCM_AUTHTAG_SIZE);
+            ret = srp_confirm_pair_setup(conn->session, raop->pairing, epk, authtag);
+        }
+        plist_mem_free(client_authtag);
+        plist_mem_free(client_epk);
         plist_free(req_root_node);
-        ret = srp_confirm_pair_setup(conn->session, raop->pairing, epk, authtag);
         if (ret < 0) {
             logger_log(raop->logger, LOGGER_ERR, "pair-pin-setup (step 3): client authentication failed\n");
             goto authentication_failed;
@@ -551,34 +556,38 @@ raop_handler_fpsetup(raop_conn_t *conn,
     int datalen = 0;
 
     data = (unsigned char *) http_request_get_data(request, &datalen);
-    if (datalen == 16) {
-        *response_data = calloc(142, sizeof(char));
-        if (*response_data) {
-            http_response_add_header(response, "Content-Type", "application/octet-stream");
-            if (!fairplay_setup(conn->fairplay, data, (unsigned char *) *response_data)) {
-                *response_datalen = 142;
-            } else {
-                // Handle error?
-                free(*response_data);
-                *response_data = NULL;
-            }
-        }
-    } else if (datalen == 164) {
-        *response_data = calloc(32, sizeof(char));
-        if (*response_data) {
-            http_response_add_header(response, "Content-Type", "application/octet-stream");
-            if (!fairplay_handshake(conn->fairplay, data, (unsigned char *) *response_data)) {
-                *response_datalen = 32;
-            } else {
-                // Handle error?
-                free(*response_data);
-                *response_data = NULL;
-            }
-        }
-    } else {
+    if (!data || (datalen != 16 && datalen != 164)) {
         logger_log(raop->logger, LOGGER_ERR, "Invalid fp-setup data length");
+        http_response_init(response, "RTSP/1.0", 400, "Bad Request");
         return;
     }
+    if (data[4] != 0x02 && data[4] != 0x03) {
+        logger_log(raop->logger, LOGGER_ERR, "Unsupported FairPlay version 0x%02x", data[4]);
+        http_response_init(response, "RTSP/1.0", 501, "Not Implemented");
+        return;
+    }
+
+    int reply_len = datalen == 16 ? 142 : 32;
+    char *reply = calloc(reply_len, sizeof(char));
+    if (!reply) {
+        http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
+        return;
+    }
+    int ret = datalen == 16 ? fairplay_setup(conn->fairplay, data, (unsigned char *) reply) :
+                             fairplay_handshake(conn->fairplay, data, (unsigned char *) reply);
+    if (ret != 0) {
+        logger_log(raop->logger, LOGGER_ERR, "FairPlay v%d setup failed (%d)", data[4], ret);
+        free(reply);
+        if (ret == -1) {
+            http_response_init(response, "RTSP/1.0", 400, "Bad Request");
+        } else {
+            http_response_init(response, "RTSP/1.0", 500, "Internal Server Error");
+        }
+        return;
+    }
+    http_response_add_header(response, "Content-Type", "application/octet-stream");
+    *response_data = reply;
+    *response_datalen = reply_len;
 }
 
 static void
@@ -588,12 +597,139 @@ raop_handler_options(raop_conn_t *conn,
 {
     http_response_add_header(response, "Public", "SETUP, RECORD, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER");
 }
+	
+static bool
+raop_handler_authorize(raop_conn_t *conn, http_request_t *request,
+                       http_response_t *response, const char *deviceID)
+{
+    raop_t *raop = conn->raop;
+    if (!deviceID) {
+        deviceID = "";
+    }
+
+    /* RFC2617 Digest authentication (md5 hash) of uxplay client-access password, if set */
+    if (!conn->authenticated && raop->callbacks.passwd) {
+        size_t pin_len = 4;
+        const char *authorization = NULL;
+        authorization = http_request_get_header(request, "Authorization");
+        if (!authorization) {
+            // if random_pw is set, but client has changed, unset it 
+            if (raop->random_pw && strncmp(raop->random_pw + pin_len + 1,  deviceID, 17)) {
+                free(raop->random_pw);
+                raop->random_pw = NULL;
+            }
+        }
+        int len = 0;
+        const char *password = raop->callbacks.passwd(raop->callbacks.cls, &len);
+        // len = -1 means use a random password for this connection; len = 0 means no password
+        if (len == -1 && raop->random_pw && raop->auth_fail_count >= MAX_PW_ATTEMPTS) {
+            // change random_pw after MAX_PW_ATTEMPTS  failed authentication attempts
+            logger_log(raop->logger, LOGGER_INFO, "Too many authentication failures: generate new random password");
+            free(raop->random_pw);
+            raop->random_pw = NULL;
+        }
+        if (len == -1 && !raop->random_pw) {
+            // get and store 4 random digits
+            int pin_4  = random_pin();
+            if (pin_4 < 0) {
+                logger_log(raop->logger, LOGGER_ERR, "Failed to generate random pin");
+                pin_4 = 1234;
+            }
+            if ((raop->random_pw =  (char *) calloc(pin_len + 1 + 18, sizeof(char)))) {
+                char *pin = raop->random_pw;
+                snprintf(pin, pin_len + 1, "%04u", pin_4 % 10000);
+                pin[pin_len] = '\0';
+                snprintf(pin + pin_len + 1, 18, "%s", deviceID);
+            } else {
+                logger_log(raop->logger, LOGGER_ERR, "Failed to allocate raop->random_pw");
+            }
+            raop->auth_fail_count = 0;
+        }
+        if (len == -1 && !authorization && raop->random_pw) {
+            if (raop->callbacks.display_pin) {
+                raop->callbacks.display_pin(raop->callbacks.cls, raop->random_pw);
+            }
+            logger_log(raop->logger, LOGGER_INFO, "*** CLIENT MUST NOW ENTER PIN = \"%s\" AS AIRPLAY PASSWORD", raop->random_pw);
+            raop->auth_fail_count++;
+        }
+        if (len && !conn->authenticated) {
+            if (len == -1) {
+                password = (const char *) raop->random_pw;
+            }
+            char nonce_string[33] = { '\0' };
+            //bool stale = false;  //not implemented
+            if (len && authorization) {
+                const char *nonce = strstr(authorization, "nonce=\"");
+                nonce = nonce ? nonce + strlen("nonce=\"") : NULL;
+                if (nonce) {
+                    const char *end = strchr(nonce, '\"');
+                    if (end && end == nonce + 32) {
+                        strncpy(nonce_string, nonce, 32);
+                    }
+                }
+                const char *method = http_request_get_method(request);
+                conn->authenticated = pairing_digest_verify(method, authorization, password);
+                if (!conn->authenticated) {
+                    // if random_pw is used, the auth_fail_count will be the number of times it is displayed after creation
+                    if (len != -1) {
+                        raop->auth_fail_count++;
+                    }
+                    logger_log(raop->logger, LOGGER_INFO, "*** authentication failure: count = %u", raop->auth_fail_count);
+                }
+                if (conn->authenticated) {
+                    //printf("initial authenticatication OK\n");
+                    conn->authenticated = conn->authenticated && !strcmp(nonce_string, raop->nonce);
+                    if (!conn->authenticated) {
+                        logger_log(raop->logger, LOGGER_INFO, "authentication rejected (nonce mismatch) %s %s",
+                                   nonce_string, raop->nonce);
+                    }			
+                }
+                if (conn->authenticated && raop->random_pw) {
+                    free (raop->random_pw);
+                    raop->random_pw = NULL;
+                }
+                if (raop->nonce) {
+                    free(raop->nonce);
+                    raop->nonce = NULL;
+                }
+                logger_log(raop->logger, LOGGER_INFO, "Client authentication %s", (conn->authenticated ? "success" : "failure"));
+            }
+            if (!conn->authenticated) {
+                /* create a nonce */
+                const char *url = http_request_get_url(request);
+                unsigned char nonce[16] = { '\0' };
+                int len = 16;
+                uint64_t now = raop_ntp_get_local_time();
+                pairing_session_make_nonce(conn->session, &now, url, nonce, len);
+                if (raop->nonce) {
+                     free(raop->nonce);
+                }
+                raop->nonce = utils_hex_to_string(nonce, len);
+                char response_text[80] = "Digest realm=\"raop\", nonce=\"";
+                strncat(response_text, raop->nonce, 80 - strlen(response_text) - 1);
+                strncat(response_text, "\"", 80 - strlen(response_text) - 1);
+                http_response_init(response, "RTSP/1.0", 401, "Unauthorized");
+                http_response_add_header(response, "WWW-Authenticate", response_text);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+#define AES_IV_SIZE 16
+#define EKEY_SIZE 72
+#define AES_KEY_SIZE 16
 
 static void
 raop_handler_setup(raop_conn_t *conn,
                    http_request_t *request, http_response_t *response,
                    char **response_data, int *response_datalen)
 {
+    unsigned char aesiv[AES_IV_SIZE] = { 0 };
+    unsigned char eaeskey[EKEY_SIZE] = { 0 };
+    unsigned char aeskey[AES_KEY_SIZE] = { 0 };	
+
     raop_t *raop = conn->raop;
     const char *dacp_id = NULL;
     const char *active_remote_header = NULL;
@@ -626,10 +762,6 @@ raop_handler_setup(raop_conn_t *conn,
     if (PLIST_IS_DATA(req_eiv_node) && PLIST_IS_DATA(req_ekey_node)) {
         // The first SETUP call that initializes keys and timing
 
-        unsigned char aesiv[16] = { 0 };
-        unsigned char aeskey[16] = { 0 };
-        unsigned char eaeskey[72] = { 0 };
-
         logger_log(raop->logger, LOGGER_DEBUG, "SETUP 1");
 
         // First setup
@@ -638,111 +770,12 @@ raop_handler_setup(raop_conn_t *conn,
         plist_t req_deviceid_node = plist_dict_get_item(req_root_node, "deviceID");
         plist_get_string_val(req_deviceid_node, &deviceID);  
 
-
-        /* RFC2617 Digest authentication (md5 hash) of uxplay client-access password, if set */
-        if (!conn->authenticated && raop->callbacks.passwd) {
-            size_t pin_len = 4;
-            const char *authorization = NULL;
-            authorization = http_request_get_header(request, "Authorization");
-            if (!authorization) {
-                // if random_pw is set, but client has changed, unset it 
-                if (raop->random_pw && strncmp(raop->random_pw + pin_len + 1,  deviceID, 17)) {
-                    free(raop->random_pw);
-                    raop->random_pw = NULL;
-                }
-            }
-            int len = 0;
-            const char *password = raop->callbacks.passwd(raop->callbacks.cls, &len);
-            // len = -1 means use a random password for this connection; len = 0 means no password
-            if (len == -1 && raop->random_pw && raop->auth_fail_count >= MAX_PW_ATTEMPTS) {
-                // change random_pw after MAX_PW_ATTEMPTS  failed authentication attempts
-                logger_log(raop->logger, LOGGER_INFO, "Too many authentication failures: generate new random password");
-                free(raop->random_pw);
-                raop->random_pw = NULL;
-            }
-            if (len == -1 && !raop->random_pw) {
-                // get and store 4 random digits
-                int pin_4  = random_pin();
-                if (pin_4 < 0) {
-                    logger_log(raop->logger, LOGGER_ERR, "Failed to generate random pin");
-                    pin_4 = 1234;
-                }
-                if ((raop->random_pw =  (char *) calloc(pin_len + 1 + 18, sizeof(char)))) {
-                    char *pin = raop->random_pw;
-                    snprintf(pin, pin_len + 1, "%04u", pin_4 % 10000);
-                    pin[pin_len] = '\0';
-                    snprintf(pin + pin_len + 1, 18, "%s", deviceID);
-                } else {
-                    logger_log(raop->logger, LOGGER_ERR, "Failed to allocate raop->random_pw");
-                }
-                raop->auth_fail_count = 0;
-            }
-            if (len == -1 && !authorization && raop->random_pw) {
-                if (raop->callbacks.display_pin) {
-                    raop->callbacks.display_pin(raop->callbacks.cls, raop->random_pw);
-                }
-                logger_log(raop->logger, LOGGER_INFO, "*** CLIENT MUST NOW ENTER PIN = \"%s\" AS AIRPLAY PASSWORD", raop->random_pw);
-                raop->auth_fail_count++;
-            }
-	    if (len && !conn->authenticated) {
- 	        if (len == -1) {
-                    password = (const char *) raop->random_pw;
-                }
-                char nonce_string[33] = { '\0' };
-                //bool stale = false;  //not implemented
-                if (len && authorization) {
-                    const char *ptr = strstr(authorization, "nonce=\"") +  strlen("nonce=\"");
-                    strncpy(nonce_string, ptr, 32);
-                    const char *method = http_request_get_method(request);
-                    conn->authenticated = pairing_digest_verify(method, authorization, password);
-		    if (!conn->authenticated) {
-                        // if random_pw is used, the auth_fail_count will be the number of times it is displayed after creation
-                        if (len != -1) {
-                            raop->auth_fail_count++;
-                        }
-                        logger_log(raop->logger, LOGGER_INFO, "*** authentication failure: count = %u", raop->auth_fail_count);
-                    }
-                    if (conn->authenticated) {
-                        //printf("initial authenticatication OK\n");
-                        conn->authenticated = conn->authenticated && !strcmp(nonce_string, raop->nonce);
-                        if (!conn->authenticated) {
-                            logger_log(raop->logger, LOGGER_INFO, "authentication rejected (nonce mismatch) %s %s",
-                                       nonce_string, raop->nonce);
-                        }			
-                    }
-                    if (conn->authenticated && raop->random_pw) {
-                        free (raop->random_pw);
-                        raop->random_pw = NULL;
-                    }
-                    if (raop->nonce) {
-                        free(raop->nonce);
-                        raop->nonce = NULL;
-                    }
-                    logger_log(raop->logger, LOGGER_INFO, "Client authentication %s", (conn->authenticated ? "success" : "failure"));
-                }
-                if (!conn->authenticated) {
-                    /* create a nonce */
-                    const char *url = http_request_get_url(request);
-                    unsigned char nonce[16] = { '\0' };
-                    int len = 16;
-                    uint64_t now = raop_ntp_get_local_time();
-                    assert (!pairing_session_make_nonce(conn->session, &now, url, nonce, len));
-                    if (raop->nonce) {
-                        free(raop->nonce);
-                    }
-                    raop->nonce = utils_hex_to_string(nonce, len);
-                    char response_text[80] = "Digest realm=\"raop\", nonce=\"";
-                    strncat(response_text, raop->nonce, 80 - strlen(response_text) - 1);
-                    strncat(response_text, "\"", 80 - strlen(response_text) - 1);
-                    http_response_init(response, "RTSP/1.0", 401, "Unauthorized");
-                    http_response_add_header(response, "WWW-Authenticate", response_text);
-                    return;
-                }
-            }
+        if (!raop_handler_authorize(conn, request, response, deviceID)) {
+            plist_free(req_root_node);
+            plist_free(res_root_node);
+            plist_mem_free(deviceID);
+            return;
         }
-	
-        char* eiv = NULL;
-        uint64_t eiv_len = 0;
         char *model = NULL;
         char *name = NULL;
         bool admit_client = true;
@@ -772,15 +805,16 @@ raop_handler_setup(raop_conn_t *conn,
             /* client is not authorized to connect */
             plist_free(res_root_node);
             plist_free(req_root_node);
+            http_response_init(response, "RTSP/1.0", 401, "Unauthorized");
             return;
         }
 
+        char* eiv = NULL;
+        uint64_t eiv_len = 0;	
         plist_get_data_val(req_eiv_node, &eiv, &eiv_len);
-        memcpy(aesiv, eiv, 16);
-        free(eiv);	
         logger_log(raop->logger, LOGGER_DEBUG, "eiv_len = %llu", eiv_len);
         if (logger_debug) {
-            char* str = utils_data_to_string(aesiv, 16, 16);
+            char* str = utils_data_to_string((unsigned char *) eiv, eiv_len, 16);
             logger_log(raop->logger, LOGGER_DEBUG, "16 byte aesiv (needed for AES-CBC audio decryption iv):\n%s", str);
             free(str);
         }
@@ -788,16 +822,29 @@ raop_handler_setup(raop_conn_t *conn,
         char* ekey = NULL;
         uint64_t ekey_len = 0;
         plist_get_data_val(req_ekey_node, &ekey, &ekey_len);
-        memcpy(eaeskey,ekey,72);
-        free(ekey);
-        logger_log(raop->logger, LOGGER_DEBUG, "ekey_len = %llu", ekey_len);
-        // eaeskey is 72 bytes, aeskey is 16 bytes
+        logger_log(raop->logger, LOGGER_DEBUG, "ekey_len = %llu", 16);
+        // ekey is 72 bytes, aeskey is 16 bytes
         if (logger_debug) {
-            char *str = utils_data_to_string((unsigned char *) eaeskey, ekey_len, 16);
-            logger_log(raop->logger, LOGGER_DEBUG, "ekey:\n%s", str);
+            char *str = utils_data_to_string((unsigned char *) ekey, ekey_len, EKEY_SIZE);
+            logger_log(raop->logger, LOGGER_DEBUG, "72 byte ekey:\n%s", str);
             free (str);
         }
-        int ret = fairplay_decrypt(conn->fairplay, (unsigned char*) eaeskey, aeskey);
+	
+        int ret = -1;
+        if (eiv_len == AES_IV_SIZE && ekey_len == EKEY_SIZE) {
+            memcpy(aesiv, eiv, AES_IV_SIZE);
+            memcpy(eaeskey,ekey, EKEY_SIZE);
+            ret = 0;
+        }
+        free(eiv);	
+        free(ekey);
+        if (ret < 0) {
+            logger_log(raop->logger, LOGGER_ERR, "SETUP 1: invalid EIV and/or EKEY: sizes (&d,%d) != (16,72)", eiv, ekey);
+            http_response_init(response, "RTSP/1.0", 400, "Bad Request");
+            return;
+        }
+
+        ret = fairplay_decrypt(conn->fairplay, (unsigned char*) eaeskey, aeskey);
         logger_log(raop->logger, LOGGER_DEBUG, "fairplay_decrypt ret = %d", ret);
         if (logger_debug) {
             char *str = utils_data_to_string(aeskey, 16, 16);
@@ -805,14 +852,15 @@ raop_handler_setup(raop_conn_t *conn,
             free(str);
         }
 
-        const char *user_agent = http_request_get_header(request, "User-Agent");
-        logger_log(raop->logger, LOGGER_INFO, "Client identified as User-Agent: %s", user_agent);	
-
         bool old_protocol = false;
+        const char *user_agent = http_request_get_header(request, "User-Agent");
+        if (user_agent) {
+            logger_log(raop->logger, LOGGER_INFO, "Client identified as User-Agent: %s", user_agent);	
 #ifdef OLD_PROTOCOL_CLIENT_USER_AGENT_LIST    /* set in global.h */
-        if (strstr(OLD_PROTOCOL_CLIENT_USER_AGENT_LIST, user_agent)) old_protocol = true;
-        if (strstr(user_agent, "AirMyPC")) old_protocol = true;   //AirMyPC/7200 still uses old protocol: unlikely to change (?)
+            if (strstr(OLD_PROTOCOL_CLIENT_USER_AGENT_LIST, user_agent)) old_protocol = true;
+            if (strstr(user_agent, "AirMyPC")) old_protocol = true;   //AirMyPC/7200 still uses old protocol: unlikely to change (?)
 #endif
+        }	
         if  (old_protocol) {    /* some windows AirPlay-client emulators use old AirPlay 1 protocol with unhashed AES key */
             logger_log(raop->logger, LOGGER_INFO, "Client identifed as using old protocol (unhashed) AES audio key)");
         } else {
@@ -1133,21 +1181,28 @@ raop_handler_set_parameter(raop_conn_t *conn,
     if (!strcmp(content_type, "text/parameters")) {
         char *datastr = NULL;
         datastr = calloc(1, datalen + 1);
-        if (data && datastr && conn->raop_rtp) {
+        if (data && datastr) {
             memcpy(datastr, data, datalen);
             if ((datalen >= 8) && !strncmp(datastr, "volume: ", 8)) {
                 float vol = 0.0f;
                 sscanf(datastr+8, "%f", &vol);
-                raop_rtp_set_volume(conn->raop_rtp, vol);
-            } else if ((datalen >= 10) && !strncmp(datastr, "progress: ", 10)) {
-                uint32_t start = 0, curr = 0, end = 0;
-                sscanf(datastr+10, "%"PRIu32"/%"PRIu32"/%"PRIu32, &start, &curr, &end);
-                raop_rtp_set_progress(conn->raop_rtp, start, curr, end);
+                if (conn->raop_rtp && raop_rtp_is_running(conn->raop_rtp)) {
+                    raop_rtp_set_volume(conn->raop_rtp, vol);
+                } else if (raop->callbacks.audio_set_volume) {
+                    /* set volume in playbin (hls) */
+                    raop->callbacks.audio_set_volume(raop->callbacks.cls, vol);
+                }
+            } else if (conn->raop_rtp) {
+                if ((datalen >= 10) && !strncmp(datastr, "progress: ", 10)) {
+                    uint32_t start = 0, curr = 0, end = 0;
+                    sscanf(datastr+10, "%"PRIu32"/%"PRIu32"/%"PRIu32, &start, &curr, &end);
+                    raop_rtp_set_progress(conn->raop_rtp, start, curr, end);
+                }
+            } else {
+                logger_log(raop->logger, LOGGER_WARNING, "RAOP not initialized at SET_PARAMETER");
             }
-        } else if (!conn->raop_rtp) {
-            logger_log(raop->logger, LOGGER_WARNING, "RAOP not initialized at SET_PARAMETER");
+            free(datastr);
         }
-        free(datastr);
     } else if (!strcmp(content_type, "image/jpeg") || !strcmp(content_type, "image/png")) {
         logger_log(raop->logger, LOGGER_DEBUG, "Got image data of %d bytes", datalen);
         if (conn->raop_rtp) {
@@ -1179,10 +1234,12 @@ raop_handler_audiomode(raop_conn_t *conn,
     plist_from_bin(data, data_len, &req_root_node);
     plist_t req_audiomode_node = plist_dict_get_item(req_root_node, "audioMode");
     plist_get_string_val(req_audiomode_node, &audiomode);
-    /* not sure what should be done with this request: usually audioMode requested is "default" */
-    int log_level = (strstr(audiomode, "default") ? LOGGER_DEBUG : LOGGER_INFO);
-    logger_log(raop->logger, log_level, "Unhandled RTSP request \"audioMode: %s\"", audiomode);
-    plist_mem_free(audiomode);
+    if (audiomode) {
+        /* not sure what should be done with this request: usually audioMode requested is "default" */
+        int log_level = (strstr(audiomode, "default") ? LOGGER_DEBUG : LOGGER_INFO);
+        logger_log(raop->logger, log_level, "Unhandled RTSP request \"audioMode: %s\"", audiomode);
+        plist_mem_free(audiomode);
+    }
     plist_free(req_root_node);
 }
 
@@ -1296,6 +1353,8 @@ raop_handler_teardown(raop_conn_t *conn,
         if (conn->raop_rtp_mirror) {
             raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
             conn->raop_rtp_mirror = NULL;
+            /*fix for iOS >= 27 (does not send teardown_110 when mirrroring is stopped) */
+            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
         }
         /* shut down any HLS connections */
         int hls_count = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_HLS);

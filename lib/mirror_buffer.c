@@ -63,6 +63,16 @@ mirror_buffer_init_aes(mirror_buffer_t *mirror_buffer, const uint64_t *streamCon
     sha_final(ctx, aesiv_video, NULL);
     sha_destroy(ctx);
 
+    /* A re-key means a new stream, so the keystream restarts: any bytes held
+     * back from the previous stream's last partial block must be dropped, or
+     * this stream is decrypted at the wrong offset from its first packet. */
+    mirror_buffer->nextDecryptCount = 0;
+    memset(mirror_buffer->og, 0, sizeof(mirror_buffer->og));
+    if (mirror_buffer->aes_ctx) {
+        aes_ctr_destroy(mirror_buffer->aes_ctx);
+        mirror_buffer->aes_ctx = NULL;
+    }
+
     // Need to be initialized externally
     mirror_buffer->aes_ctx = aes_ctr_init(aeskey_video, aesiv_video);
 }
@@ -84,8 +94,18 @@ mirror_buffer_init(logger_t *logger, const unsigned char *aeskey)
 void mirror_buffer_decrypt(mirror_buffer_t *mirror_buffer, unsigned char* input, unsigned char* output, int inputLen) {
     // Start decrypting
     if (mirror_buffer->nextDecryptCount > 0) {//mirror_buffer->nextDecryptCount = 10
+        int n = mirror_buffer->nextDecryptCount;
+        int m = (n < inputLen ? n :inputLen);
         for (int i = 0; i < mirror_buffer->nextDecryptCount; i++) {
-            output[i] = (input[i] ^ mirror_buffer->og[(16 - mirror_buffer->nextDecryptCount) + i]);
+            output[i] = (input[i] ^ mirror_buffer->og[(16 - n) + i]);
+            // if less than one full frame has arrived, place data in buffer, and wait
+            // for rest to come without starting decryption.
+            // not usual with real Apple clients, but needed for
+            // some third-party clients. 
+            if (m < n) {
+                mirror_buffer->nextDecryptCount = n - m;
+                return;
+            }
         }
     }
     // Handling encrypted bytes

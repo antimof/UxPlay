@@ -23,9 +23,31 @@
 #include <gst/gst.h>
 #include <gst/app/gstappsrc.h>
 #include "video_renderer.h"
+#include <gst/video/videooverlay.h>
 
-#define SECOND_IN_NSECS 1000000000UL
-#define SECOND_IN_MICROSECS 1000000
+static uintptr_t external_window_handle = 0;
+
+static GstBusSyncReply
+window_handle_bus_sync_handler(GstBus *bus, GstMessage *message, gpointer user_data) {
+    if (gst_is_video_overlay_prepare_window_handle_message(message)) {
+        if (external_window_handle) {
+            GstElement *sink = GST_ELEMENT(GST_MESSAGE_SRC(message));
+            gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(sink), (guintptr) external_window_handle);
+        }
+        gst_message_unref(message);
+        return GST_BUS_DROP;
+    }
+    return GST_BUS_PASS;
+}
+
+/* can be called to make a previously-prepared external video window available for GStreamer to use.
+ * If it has not already been called when the "prepare_window_handle" message is received, GStreamer
+ * will create its own window (which is currently the case on all supported platforms) */
+void video_renderer_set_window_handle(uintptr_t handle) {
+    external_window_handle = handle;
+}
+
+#define SECOND_IN_NSECS 1000000000ULL
 #ifdef X_DISPLAY_FIX
 #include <gst/video/navigation.h>
 #include "x_display_fix.h"
@@ -36,10 +58,8 @@ static unsigned char X11_search_attempts = 0;
 
 static GstClockTime gst_video_pipeline_base_time = GST_CLOCK_TIME_NONE;
 static logger_t *logger = NULL;
-static unsigned short width, height, width_source, height_source;  /* not currently used */
 static bool first_packet = false;
 static bool sync = false;
-static bool auto_videosink = true;
 static bool hls_video = false;
 #ifdef X_DISPLAY_FIX
 static bool use_x11 = false;
@@ -53,6 +73,7 @@ static gboolean hls_seek_enabled = FALSE;
 static gboolean hls_playing = FALSE;
 static gboolean hls_buffer_empty = FALSE;
 static gboolean hls_buffer_full = FALSE;
+static gdouble hls_volume_level = 1.0; 
 static int type_264 = 0;
 static int type_265 = 0;
 static int type_hls = 0;
@@ -77,10 +98,12 @@ typedef enum {
 #define NCODECS  3   /* renderers for h264,h265, and jpeg images */
 
 struct video_renderer_s {
-    GstElement *appsrc, *pipeline, *textsrc;
+    GstElement *appsrc;
+    GstElement *pipeline;
+    GstElement *textsrc;
+    GstElement *videosink;
     GstBus *bus;
     const char *codec;
-    bool autovideo;
     int id;
     char *uri;
     gboolean eos;
@@ -172,14 +195,6 @@ static const char jpeg_caps[]="image/jpeg";
 static const char h264_caps[]="video/x-h264,stream-format=(string)byte-stream,alignment=(string)au";
 static const char h265_caps[]="video/x-h265,stream-format=(string)byte-stream,alignment=(string)au";
 
-void video_renderer_size(float *f_width_source, float *f_height_source, float *f_width, float *f_height) {
-    width_source = (unsigned short) *f_width_source;
-    height_source = (unsigned short) *f_height_source;
-    width = (unsigned short) *f_width;
-    height = (unsigned short) *f_height;
-    logger_log(logger, LOGGER_DEBUG, "begin video stream wxh = %dx%d; source %dx%d", width, height, width_source, height_source);
-}
-
 GstElement *make_video_sink(const char *videosink, const char *videosink_options) {
     /* used to build a videosink for playbin, using the user-specified string "videosink" */ 
     GstElement *video_sink = gst_element_factory_make(videosink, "videosink");
@@ -222,6 +237,33 @@ GstElement *make_video_sink(const char *videosink, const char *videosink_options
     return video_sink;
 }
 
+#ifdef NEED_G_STRING_REPLACE
+guint
+g_string_replace (GString     *string,
+                  const gchar *find,
+                  const gchar *replace,
+                  guint        limit)
+{
+  if (find == NULL || find[0] == '\0')
+    return 0;
+
+  gchar **parts = g_strsplit (string->str, find, limit + 1);
+  if (parts == NULL || parts[0] == NULL)
+    {
+      g_strfreev (parts);
+      return 0;
+    }
+
+  gchar *joined = g_strjoinv (replace, parts);
+  g_strfreev (parts);
+
+  g_string_assign (string, joined);
+  g_free (joined);
+
+  return g_strv_length (parts);
+}
+#endif
+
 void video_renderer_init(logger_t *render_logger, const char *server_name, videoflip_t videoflip[2], const char *parser, const char * rtp_pipeline,
                           const char *decoder, const char *converter, const char *videosink, const char *videosink_options, 
                           bool initial_fullscreen, bool video_sync, bool h265_support, bool coverart_support, guint playbin_version, const char *uri) {
@@ -230,7 +272,7 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
     bool rtp = (bool) strlen(rtp_pipeline);
     hls_video = (uri != NULL);
     /* videosink choices that are auto */
-    auto_videosink = (strstr(videosink, "autovideosink") || strstr(videosink, "fpsdisplaysink"));
+    bool auto_videosink = (strstr(videosink, "autovideosink") || strstr(videosink, "fpsdisplaysink"));
 
     logger = render_logger;
     logger_debug = (logger_get_level(logger) >= LOGGER_DEBUG);
@@ -240,7 +282,7 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
     hls_seek_end = -1;
     hls_duration = -1;
     hls_buffer_empty = TRUE;
-    hls_buffer_empty = FALSE;
+    hls_buffer_full = FALSE;
     type_hls = -1;
     type_264 = -1;
     type_265 = -1;
@@ -274,10 +316,10 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
         g_assert (i < 3);
         renderer_type[i] = (video_renderer_t *) calloc(1, sizeof(video_renderer_t));
         g_assert(renderer_type[i]);
-        renderer_type[i]->autovideo = auto_videosink;
         renderer_type[i]->id = i;
         renderer_type[i]->bus = NULL;
         renderer_type[i]->appsrc = NULL;
+        renderer_type[i]->videosink = NULL;
         renderer_type[i]->textsrc = NULL;
         renderer_type[i]->uri = NULL;
         renderer_type[i]->eos = FALSE;
@@ -314,6 +356,7 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
             flags |= GST_PLAY_FLAG_DOWNLOAD;
             flags |= GST_PLAY_FLAG_BUFFERING;    // set by default in playbin3, but not in playbin2; is it needed?
             g_object_set(renderer_type[i]->pipeline, "flags", flags, NULL);
+            g_object_set(renderer_type[i]->pipeline, "volume", hls_volume_level, NULL);
             //g_object_set (G_OBJECT (renderer_type[i]->pipeline), "uri", uri, NULL);
         } else {
             bool jpeg_pipeline = false;
@@ -418,26 +461,25 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
         /* setting char *x11_display_name to NULL means the value is taken from $DISPLAY in the environment 
          * (a uxplay option to specify a different value is possible)  */
         char *x11_display_name = NULL;
-        if (use_x11) {
-            if (i == 0) {
-                renderer_type[0]->gst_window = (X11_Window_t *) calloc(1, sizeof(X11_Window_t));
-                g_assert(renderer_type[0]->gst_window);
-                get_X11_Display(renderer_type[0]->gst_window, x11_display_name);
-                if (renderer_type[0]->gst_window->display) {
-                    renderer_type[0]->use_x11 = true;
-                } else {
-                    free(renderer_type[0]->gst_window);
-                    renderer_type[0]->gst_window = NULL;
-                }
-            } else if (renderer_type[0]->use_x11) {
-                renderer_type[i]->gst_window = (X11_Window_t *) calloc(1, sizeof(X11_Window_t));
-                g_assert(renderer_type[i]->gst_window);
-                memcpy(renderer_type[i]->gst_window, renderer_type[0]->gst_window, sizeof(X11_Window_t));
+        /* each renderer opens its own X11 Display connection: unused renderers are destroyed
+         * (closing their Display) once the codec is chosen, so the connection cannot be shared */
+        if (use_x11 && (i == 0 || renderer_type[0]->use_x11)) {
+            if (!init_X11_threads()) {
+                logger_log(logger, LOGGER_WARNING, "XInitThreads() failed: Xlib thread support is not available");
+            }
+            renderer_type[i]->gst_window = (X11_Window_t *) calloc(1, sizeof(X11_Window_t));
+            g_assert(renderer_type[i]->gst_window);
+            get_X11_Display(renderer_type[i]->gst_window, x11_display_name);
+            if (renderer_type[i]->gst_window->display) {
                 renderer_type[i]->use_x11 = true;
+            } else {
+                free(renderer_type[i]->gst_window);
+                renderer_type[i]->gst_window = NULL;
             }
         }
 #endif
-        renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);	
+        renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);
+        gst_bus_set_sync_handler(renderer_type[i]->bus, window_handle_bus_sync_handler, NULL, NULL);
         gst_element_set_state (renderer_type[i]->pipeline, GST_STATE_READY);
         GstState state;
         GstStateChangeReturn ret = gst_element_get_state (renderer_type[i]->pipeline, &state, NULL, 100 * GST_MSECOND);
@@ -490,14 +532,8 @@ void video_renderer_start() {
 	state_name = gst_element_state_get_name(state);
 	logger_log(logger, LOGGER_DEBUG, "video renderer_start: state %s", state_name);
         return;
-    } 
-    /* when not hls, start both h264 and h265 pipelines; will shut down the "wrong" one when we know the codec */
-    for (int i = 0; i < n_renderers; i++) {
-        gst_element_set_state (renderer_type[i]->pipeline, GST_STATE_PAUSED);
-        gst_element_get_state(renderer_type[i]->pipeline, &state, NULL, 1000 * GST_MSECOND);
-        state_name = gst_element_state_get_name(state);
-        logger_log(logger, LOGGER_DEBUG, "video renderer_start: renderer %d %p state %s", i, renderer_type[i], state_name);
     }
+    // When not in HLS, do nothing (code moved to video_renderer_choose_codec_and_size(...()
     renderer = NULL;
     first_packet = true;
 #ifdef X_DISPLAY_FIX
@@ -505,19 +541,26 @@ void video_renderer_start() {
 #endif
 }
 
-/* used to find any X11 Window used by the playbin (HLS) pipeline after it starts playing. 
-*  if use_x11 is true, called every 100 ms after playbin state is READY until the x11 window is found*/
+/* this is a g_timeout_add (100ms interval) callback in the uxplay main_loop that watches to see if an X11 window has been
+   created by GStreamer's Playbin/Playbin3 (to activate X11 features such as full-screen toggle.).
+   Initially renderer->use_x11 is true if the requested videosink was either X11 (xvimagesink or ximagesink)
+   or auto (autovideosink, fpsdisplaysink).    In the auto case, renderer->use_x11 is set to false
+   once a bus message that the  videosink has been chosen is received, and the choice is NOT X11. */
 bool waiting_for_x11_window() {
     if (!hls_video) {
+        /* not HLS */
         return false;
     }
 #ifdef X_DISPLAY_FIX
-    if (use_x11 && renderer->gst_window) {
-        get_x_window(renderer->gst_window, renderer->server_name);
-        if (!renderer->gst_window->window) {
-	    return true;    /* window still not found */
-        }
+    /*not using X11 */
+    if (!renderer || !renderer->gst_window || !renderer->use_x11) {
+        return false;
     }
+    get_x_window(renderer->gst_window, renderer->server_name);
+    if (!renderer->gst_window->window) {
+        return true;    /* may be using X11, but window still not found */
+    }
+    /* have found X11 window */
     if (fullscreen) {
          set_fullscreen(renderer->gst_window, &fullscreen);
     }
@@ -696,20 +739,24 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
         GstState state;
         GstStateChangeReturn ret;
         gst_element_get_state(renderer->pipeline, &state, NULL, 100 * GST_MSECOND);
-        logger_log(logger, LOGGER_DEBUG,"pipeline state is %s", gst_element_state_get_name(state));
+        logger_log(logger, LOGGER_DEBUG, "pipeline state is %s", gst_element_state_get_name(state));
         if (state != GST_STATE_NULL) {
             if (!hls_video) {
                 gst_app_src_end_of_stream (GST_APP_SRC(renderer->appsrc));
             }
             ret = gst_element_set_state (renderer->pipeline, GST_STATE_NULL);
-            logger_log(logger, LOGGER_DEBUG,"pipeline_state_change_return: %s",
+            logger_log(logger, LOGGER_DEBUG, "pipeline_state_change_return: %s",
                        gst_element_state_change_return_get_name(ret));
             gst_element_get_state(renderer->pipeline, &state, NULL, 1000 * GST_MSECOND);
-            logger_log(logger, LOGGER_DEBUG,"pipeline state is %s", gst_element_state_get_name(state));
+            logger_log(logger, LOGGER_DEBUG, "pipeline state is %s", gst_element_state_get_name(state));
         }
         if (renderer->appsrc) {
             gst_object_unref (renderer->appsrc);
             renderer->appsrc = NULL;
+        }
+        if (renderer->videosink) {
+            gst_object_unref (renderer->videosink);
+            renderer->videosink = NULL;
         }
         if (renderer->textsrc) {
             gst_object_unref (renderer->textsrc);
@@ -717,9 +764,10 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
         }	
         gst_object_unref(renderer->bus);
         gst_object_unref(renderer->pipeline);
+
 #ifdef X_DISPLAY_FIX
-        if (renderer->gst_window){
-	  // free_X11_Display(renderer->gst_window);   without this, a memory leak; with it, a coredump
+        if (renderer->gst_window) {
+            close_X11_display(renderer->gst_window);
             free(renderer->gst_window);
             renderer->gst_window = NULL;
         }
@@ -729,7 +777,7 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
         }
         free (renderer);
         renderer = NULL;
-        logger_log(logger, LOGGER_DEBUG,"renderer destroyed\n");	
+        logger_log(logger, LOGGER_DEBUG, "renderer destroyed\n");	
     }
 }
 
@@ -737,8 +785,10 @@ void video_renderer_destroy() {
     for (int i = 0; i < n_renderers; i++) {
         if (renderer_type[i]) {
             video_renderer_destroy_instance(renderer_type[i]);
+            renderer_type[i] = NULL;
         }
     }
+    renderer = NULL;
 }
 
 static void get_stream_status_name(GstStreamStatusType type, char *name, size_t len) {
@@ -775,7 +825,8 @@ static void hls_video_seek_to_start_position(GstElement *pipeline) {
         && hls_requested_start_position  <= hls_seek_end) {
         g_print("***************** seek to hls_requested_start_position %" GST_TIME_FORMAT "\n", GST_TIME_ARGS(hls_requested_start_position));
         if (gst_element_seek_simple (pipeline, GST_FORMAT_TIME,
-				 GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT, hls_requested_start_position)) {
+                                     (GstSeekFlags) (GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE),
+                                     hls_requested_start_position)) {
             hls_requested_start_position = 0;
         } else {
             g_print("*** seek to requested_start_position failed\n"); 
@@ -952,18 +1003,22 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
             }
 
         }
-        if (renderer->autovideo) {
-            char *sink = strstr(GST_MESSAGE_SRC_NAME(message), "-actual-sink-");
-            if (sink) {
-                sink += strlen("-actual-sink-");
-                if (strstr(GST_MESSAGE_SRC_NAME(message), renderer->codec)) {
-                    logger_log(logger, LOGGER_DEBUG, "GStreamer: automatically-selected videosink"
-                               " (renderer %d: %s) is \"%ssink\"", renderer->id + 1,
-                               renderer->codec, sink);
+        if (!renderer->videosink) {
+            const gchar *src_name = GST_MESSAGE_SRC_NAME(message);
+            if (src_name && strstr(src_name, renderer->codec)) {
+                if (strstr(src_name, "sink")) {
+                    GstState old_state, new_state;
+                    gst_message_parse_state_changed(message, &old_state, &new_state, NULL);                   
+                    // Element is safe to capture once it hits or finishes its READY transition
+                    if (new_state >= GST_STATE_READY) {
+                        renderer->videosink = GST_ELEMENT(gst_object_ref(message->src));
+                        logger_log(logger, LOGGER_DEBUG, 
+                                   "videosink element (renderer %d: %s)  identified as: %s",
+                                    renderer->id + 1, renderer->codec, src_name);
 #ifdef X_DISPLAY_FIX
-                    renderer->use_x11 = (strstr(sink, "ximage") || strstr(sink, "xvimage"));
+                        renderer->use_x11 = (strstr(src_name, "ximage") || strstr(src_name, "xvimage"));
 #endif
-                    renderer->autovideo = false;
+                    }
                 }
             }
         }
@@ -1012,13 +1067,18 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
     return TRUE;
 }
 
-int video_renderer_choose_codec (bool video_is_jpeg, bool video_is_h265) {
+int video_renderer_choose_codec_and_size (bool video_is_jpeg, bool video_is_h265, video_geometry_t *video_geometry) {
     video_renderer_t *renderer_used = NULL;
     g_assert(!hls_video);
     if (video_is_jpeg) {
         g_assert(type_jpeg != -1);
         renderer_used = renderer_type[type_jpeg];
     } else {
+        logger_log(logger, LOGGER_INFO,"*** codec is %s: geometry is (w,h)=(%d,%d) (source); (x,y)=(%d,%d); (w,h)=(%d,%d)\n",
+                   video_is_h265 ? "h265" : "h264",
+                   video_geometry->width_source,video_geometry->height_source,
+                   video_geometry->x_offset,video_geometry->y_offset,
+                   video_geometry->width,video_geometry->height);
         if (video_is_h265) {
             if (type_265 == -1) {
                 logger_log(logger, LOGGER_ERR, "video is h265 but the -h265 option was not used");
@@ -1038,6 +1098,14 @@ int video_renderer_choose_codec (bool video_is_jpeg, bool video_is_h265) {
         return -1;
     }
     renderer = renderer_used;
+
+    // code moved here from video_renderer_start
+    GstState state;
+    const gchar *state_name = NULL;    
+    gst_element_set_state (renderer->pipeline, GST_STATE_PAUSED);
+    gst_element_get_state(renderer->pipeline, &state, NULL, 1000 * GST_MSECOND);
+    state_name = gst_element_state_get_name(state);
+
     gst_element_set_state (renderer->pipeline, GST_STATE_PLAYING);
     GstState old_state, new_state;
     if (gst_element_get_state(renderer->pipeline, &old_state, &new_state, 100 * GST_MSECOND) == GST_STATE_CHANGE_FAILURE) {
@@ -1047,15 +1115,13 @@ int video_renderer_choose_codec (bool video_is_jpeg, bool video_is_h265) {
     logger_log(logger, LOGGER_DEBUG, "video_pipeline state change from %s to %s\n",
                gst_element_state_get_name (old_state),gst_element_state_get_name (new_state));
     gst_video_pipeline_base_time = gst_element_get_base_time(renderer->appsrc);
-    if (strstr(renderer->codec, h265)) {
-        logger_log(logger, LOGGER_INFO, "*** video format is h265 high definition (HD/4K) video %dx%d", width, height);
-    }
+
     /* destroy unused renderers */
     for (int i = 0; i < n_renderers; i++) {
         if (renderer_type[i] == renderer) {
             continue;
         }
-	if (renderer_type[i]) {
+        if (renderer_type[i]) {
             video_renderer_t *renderer_unused = renderer_type[i];
             renderer_type[i] = NULL;
             video_renderer_destroy_instance(renderer_unused);
@@ -1113,23 +1179,21 @@ bool video_get_playback_info(double *duration, double *position, double *seek_st
 }
 
 void video_renderer_set_start(float position) {
-    int pos_in_micros = (int) (position * SECOND_IN_MICROSECS);
-    hls_requested_start_position = (gint64) (pos_in_micros * GST_USECOND);
+    hls_requested_start_position = (gint64) ((double) position * GST_SECOND);
     logger_log(logger, LOGGER_DEBUG, "register HLS video start position %f %lld", position,
                hls_requested_start_position);    
 }
 
 void video_renderer_seek(float position) {
-    int pos_in_micros = (int) (position * SECOND_IN_MICROSECS);
-    gint64 seek_position = (gint64) (pos_in_micros * GST_USECOND);
+     gint64 seek_position = (gint64) ((double) position * GST_SECOND);
     /* don't seek to within 1  microsecond  of beginning or end of video */
-    if (hls_duration < 2000) return;
+    if (!renderer || hls_duration < 2000) return;
     seek_position =  seek_position < 1000 ? 1000 : seek_position;
     seek_position =  seek_position > hls_duration  - 1000 ? hls_duration - 1000 : seek_position;
     g_print("SCRUB: seek to %f secs =  %" GST_TIME_FORMAT ", duration = %" GST_TIME_FORMAT "\n", position,
             GST_TIME_ARGS(seek_position),  GST_TIME_ARGS(hls_duration));
     gboolean result = gst_element_seek_simple(renderer->pipeline, GST_FORMAT_TIME,
-                                              (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT),
+                                              (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE),
                                               seek_position);
     if (result) {
         g_print("seek succeeded\n");
@@ -1147,9 +1211,30 @@ unsigned int video_renderer_listen(void *loop, int id) {
 }
 
 bool video_renderer_eos_watch() {
-    if (hls_video && renderer->eos) {
+    if (hls_video && renderer && renderer->eos) {
         renderer->eos = FALSE;
 	return true;
     }
     return false; 
+}
+
+void video_renderer_hls_set_volume(double volume) {
+    if (!renderer || strcmp(renderer->codec, hls)) {
+       return;
+    }
+    volume = (volume > 10.0) ? 10.0 : volume;
+    volume = (volume < 0.0) ? 0.0 : volume;
+    hls_volume_level = (gdouble) volume;
+    if (renderer && !strcmp(renderer->codec, hls)) {
+        g_object_set(renderer->pipeline, "volume", volume, NULL);
+    }
+}
+
+bool gstreamer_decoder_check(const char *decoder) {
+    GstElementFactory *factory = gst_element_factory_find(decoder) ;
+    if (!factory) {
+        return false;
+    }
+    gst_object_unref(factory);
+    return true;
 }

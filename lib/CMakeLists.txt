@@ -1,4 +1,4 @@
-include_directories( playfair llhttp )
+include_directories( playfair fairplay_v2 llhttp )
 
 message( STATUS "*** CFLAGS \"" ${CMAKE_C_FLAGS} "\" from build environment will be postpended to CMAKE_CFLAGS" )
 
@@ -64,11 +64,15 @@ if ( APPLE )
   target_link_libraries( airplay 
                          pthread
                          playfair
+			 fairplay_v2
+                         dnssd
                          llhttp )
 elseif( WIN32 )
   target_link_libraries( airplay 
                          pthread
                          playfair
+			 fairplay_v2
+                         dnssd
                          llhttp
                          wsock32
 			 iphlpapi
@@ -77,6 +81,8 @@ else()
   target_link_libraries( airplay PUBLIC
           pthread
           playfair
+	  fairplay_v2
+          dnssd
           llhttp )
 endif()
 
@@ -125,56 +131,30 @@ if( APPLE )
   find_library( LIBCRYPTO libcrypto.a PATHS ${OPENSSL_LIBRARY_DIRS} REQUIRED )
   message( "(Static linking) LIBCRYPTO "  ${LIBCRYPTO}  )
   target_link_libraries( airplay ${LIBCRYPTO} )
+  target_link_libraries( fairplay_v2 ${LIBCRYPTO} )
   if( LIBCRYPTO MATCHES "/opt/local/lib/libcrypto.a" ) #MacPorts openssl
     find_library( LIBZ libz.a)  # needed by MacPorts openssl
     message("(MacPorts) LIBZ= " ${LIBZ} )
-    target_link_libraries( airplay  ${LIBZ} )
   endif()
-  target_include_directories( airplay PRIVATE ${OPENSSL_INCLUDE_DIRS} )
+
+  foreach( target airplay fairplay_v2 )
+    target_link_libraries( ${target} ${LIBCRYPTO} )
+    if( LIBZ )
+      target_link_libraries( ${target} ${LIBZ} )
+    endif()
+    target_include_directories( ${target} PRIVATE ${OPENSSL_INCLUDE_DIRS} )
+  endforeach()
 elseif( WIN32 )
   find_package(OpenSSL 1.1.1 REQUIRED)
-  target_compile_definitions( airplay PUBLIC OPENSSL_API_COMPAT=0x10101000L )
-  target_link_libraries( airplay  OpenSSL::Crypto )
+  foreach( target airplay fairplay_v2 )
+    target_compile_definitions( ${target} PUBLIC OPENSSL_API_COMPAT=0x10101000L )
+    target_link_libraries( ${target} OpenSSL::Crypto )
+  endforeach()
 else()
   find_package(OpenSSL 1.1.1 REQUIRED)
-  target_compile_definitions( airplay PUBLIC OPENSSL_API_COMPAT=0x10101000L )
-  target_link_libraries( airplay PUBLIC OpenSSL::Crypto )
+  foreach( target airplay fairplay_v2 )
+    target_compile_definitions( ${target} PUBLIC OPENSSL_API_COMPAT=0x10101000L )
+    target_link_libraries( ${target} PUBLIC OpenSSL::Crypto )
+  endforeach()
 endif()
 
-#dns_sd 
-if ( NOT APPLE )
-  pkg_search_module(AVAHI_DNSSD avahi-compat-libdns_sd)
-  if (AVAHI_DNSSD_FOUND)
-    target_include_directories( airplay PRIVATE ${AVAHI_DNSSD_INCLUDE_DIRS} )
-    find_library( DNSSD ${AVAHI_DNSSD_LIBRARIES} PATH ${AVAHI_DNSSD_LIBDIR})
-    target_link_libraries(airplay PUBLIC ${DNSSD} )
-  else()  # can also build if mDNSResponder or another implementation of dns_sd is present instead of Avahi
-    if ( WIN32 )
-      if (DEFINED ENV{BONJOUR_SDK_HOME}) 
-        set(BONJOUR_SDK "$ENV{BONJOUR_SDK_HOME}" )
-      else()
-        set(BONJOUR_SDK "C:\\Program Files\\Bonjour SDK")
-      endif()
-      message( STATUS "BONJOUR_SDK_HOME " ${BONJOUR_SDK} )
-      set(DNSSD "${BONJOUR_SDK}/Lib/x64/dnssd.lib")
-      target_link_libraries(airplay ${DNSSD} )
-      message( STATUS "dns_sd: using " ${DNSSD} )
-      find_path(DNSSD_INCLUDE_DIR dns_sd.h HINTS ${BONJOUR_SDK}/Include )
-    else()
-      find_library( DNSSD dns_sd )
-      if( NOT DNSSD )
-        message( FATAL_ERROR "libdns_sd missing; can be provided by avahi_compat-libdns_sd or mDNSResponder." )
-      else()
-        message( STATUS "dns_sd:  found" ${DNSSD} )
-      endif()
-      target_link_libraries(airplay PUBLIC ${DNSSD} ) 
-      find_path(DNSSD_INCLUDE_DIR dns_sd.h HINTS ${CMAKE_INSTALL_INCLUDEDIR} )
-    endif()
-    if ( NOT DNSSD_INCLUDE_DIR )
-       message( FATAL_ERROR " dns_sd.h not found ")
-     else()
-        message( STATUS "found dns_sd.h in " ${DNSSD_INCLUDE_DIR} )
-     endif()
-    target_include_directories( airplay PRIVATE ${DNSSD_INCLUDE_DIR} )
-  endif()
-endif()	
